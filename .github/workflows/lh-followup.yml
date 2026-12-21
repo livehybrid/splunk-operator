@@ -3,9 +3,11 @@
 name: LH follow-up scans
 
 on:
-  push:
-    branches: ["livehybrid/ubi-experiments"]
   workflow_dispatch:
+    inputs:
+      only:
+        description: "scan | unit | kind | all"
+        default: all
 
 permissions:
   contents: read
@@ -19,6 +21,7 @@ env:
 
 jobs:
   scan:
+    if: inputs.only == 'all' || inputs.only == 'scan'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -103,6 +106,7 @@ jobs:
           path: out/${{ matrix.label }}/
 
   unit-tests:
+    if: inputs.only == 'all' || inputs.only == 'unit'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -144,6 +148,7 @@ jobs:
             unit_test*.xml
 
   kind-smoke:
+    if: inputs.only == 'all' || inputs.only == 'kind'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -185,6 +190,7 @@ jobs:
         run: |
           set -euxo pipefail
           kubectl apply --server-side -k config/crd
+          helm repo add jetstack https://charts.jetstack.io
           helm dependency build helm-chart/splunk-operator
           helm install splunk-operator helm-chart/splunk-operator -n splunk-operator --create-namespace \
             --set splunkOperator.image.repository='${{ steps.ref.outputs.ref }}' \
