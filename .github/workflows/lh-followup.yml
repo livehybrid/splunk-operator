@@ -210,7 +210,7 @@ jobs:
             namespace: splunk-operator
           spec:
             image: docker.io/splunk/splunk:10.4.0
-            imagePullPolicy: Never
+            imagePullPolicy: IfNotPresent
           EOF
           for i in $(seq 1 60); do
             kubectl -n splunk-operator get sts splunk-smoke-standalone >/dev/null 2>&1 && break
