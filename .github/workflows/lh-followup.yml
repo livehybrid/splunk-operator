@@ -18,6 +18,8 @@ env:
   OSV_VERSION: "2.8.0"
   LH1_UBI: ghcr.io/livehybrid/splunk-operator:3.2.0-lh.1@sha256:c29645b349d45e3d460fff3241d2afe08f0060aae942ef590933b7c6a6ea04cd
   LH1_DISTROLESS: ghcr.io/livehybrid/splunk-operator:3.2.0-lh.1-distroless@sha256:30930da80e7a2cdab73163e128e32a809fc30eb4d6425f9e82782d80b0e2d0a2
+  LH2_UBI: ghcr.io/livehybrid/splunk-operator:3.2.0-lh.2@sha256:8d0b006440cdf75f265d4824f59072395f86839b49e867fe03eeaecc7409138a
+  LH2_DISTROLESS: ghcr.io/livehybrid/splunk-operator:3.2.0-lh.2-distroless@sha256:6ef66071994c5029225421f01b1e102958ba2ec0bacc2ed4ef96a30c0227c5a5
 
 jobs:
   scan:
@@ -27,6 +29,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { label: lh2-ubi9micro-amd64,  ref: LH2_UBI,        platform: linux/amd64 }
+          - { label: lh2-ubi9micro-arm64,  ref: LH2_UBI,        platform: linux/arm64 }
+          - { label: lh2-distroless-amd64, ref: LH2_DISTROLESS, platform: linux/amd64 }
+          - { label: lh2-distroless-arm64, ref: LH2_DISTROLESS, platform: linux/arm64 }
           - { label: lh1-distroless-amd64, ref: LH1_DISTROLESS, platform: linux/amd64 }
           - { label: lh1-distroless-arm64, ref: LH1_DISTROLESS, platform: linux/arm64 }
           - { label: lh1-ubi8-amd64,       ref: LH1_UBI,        platform: linux/amd64 }
@@ -154,6 +160,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { label: lh2-ubi9micro, ref: LH2_UBI }
+          - { label: lh2-distroless, ref: LH2_DISTROLESS }
           - { label: lh1-distroless, ref: LH1_DISTROLESS }
           - { label: lh1-ubi8, ref: LH1_UBI }
           - { label: upstream-3.2.0, ref: "docker.io/splunk/splunk-operator:3.2.0" }
