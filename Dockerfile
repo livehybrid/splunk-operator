@@ -1,7 +1,7 @@
 # Setup defaults for build arguments
 ARG BASE_IMAGE=registry.access.redhat.com/ubi8/ubi-minimal
-ARG BASE_IMAGE_VERSION=8.10-1786322860
-ARG BUILDER_IMAGE=golang:1.26.5
+ARG BASE_IMAGE_VERSION=8.10-1797829996
+ARG BUILDER_IMAGE=golang:1.26.12
 ARG GOTOOLCHAIN=auto
 ARG BUILDPLATFORM
 
@@ -75,6 +75,7 @@ RUN if grep -q 'Ubuntu' /etc/os-release; then \
         microdnf update -y libxml2 && \
         microdnf update -y libgcc && \
         microdnf update -y gnutls && \
+        microdnf upgrade -y --refresh --nodocs && \
         microdnf clean all; \
     fi
 

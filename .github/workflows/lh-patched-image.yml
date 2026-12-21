@@ -1,0 +1,191 @@
+# livehybrid fork only: build a patched Splunk Operator image, scan it and the
+# published upstream images with Trivy (same action pin and severity settings as
+# livehybrid/dashpub), and push to ghcr.io/livehybrid/splunk-operator.
+# Never pushes :latest.
+name: LH patched image
+
+on:
+  push:
+    branches: ["livehybrid/patched-image"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_VERSION: "3.2.0"
+  LH_REV: "1"
+  IMAGE: ghcr.io/livehybrid/splunk-operator
+  TRIVY_CACHE: ${{ github.workspace }}/.cache/trivy
+
+jobs:
+  build-scan-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build UBI image (amd64, local)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: local/splunk-operator:ubi
+          cache-from: type=gha,scope=ubi
+          cache-to: type=gha,mode=max,scope=ubi
+
+      - name: Build distroless image (amd64, local)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.distroless
+          platforms: linux/amd64
+          load: true
+          tags: local/splunk-operator:distroless
+          cache-from: type=gha,scope=distroless
+          cache-to: type=gha,mode=max,scope=distroless
+
+      # Same action pin and settings as livehybrid/dashpub docker-image-build.yml.
+      - name: Trivy (dashpub settings) - patched UBI image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/splunk-operator:ubi
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+          cache-dir: ${{ env.TRIVY_CACHE }}
+
+      - name: Trivy JSON reports - ours vs upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v trivy
+          trivy --version
+          mkdir -p reports
+          declare -A imgs=(
+            [lh-ubi]=local/splunk-operator:ubi
+            [lh-distroless]=local/splunk-operator:distroless
+            [upstream-latest]=docker.io/splunk/splunk-operator:latest
+            [upstream-${UPSTREAM_VERSION}]=docker.io/splunk/splunk-operator:${UPSTREAM_VERSION}
+            [upstream-${UPSTREAM_VERSION}-distroless]=docker.io/splunk/splunk-operator:${UPSTREAM_VERSION}-distroless
+          )
+          {
+            echo "| image | fixable CRITICAL | fixable HIGH | all CRITICAL | all HIGH |"
+            echo "|---|---|---|---|---|"
+          } > reports/summary.md
+          for name in lh-ubi lh-distroless upstream-latest "upstream-${UPSTREAM_VERSION}" "upstream-${UPSTREAM_VERSION}-distroless"; do
+            ref="${imgs[$name]}"
+            for mode in fixable all; do
+              extra=(); [[ $mode == fixable ]] && extra=(--ignore-unfixed)
+              trivy image --quiet --cache-dir "$TRIVY_CACHE" --skip-db-update \
+                --severity CRITICAL,HIGH --pkg-types os,library "${extra[@]}" \
+                --format json -o "reports/${name}-${mode}.json" "$ref"
+            done
+            c() { jq "[.Results[]?.Vulnerabilities[]? | select(.Severity==\"$2\")] | length" "reports/${name}-$1.json"; }
+            echo "| ${name} (\`${ref}\`) | $(c fixable CRITICAL) | $(c fixable HIGH) | $(c all CRITICAL) | $(c all HIGH) |" >> reports/summary.md
+            jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // ""), (.Status // ""), $t] | @tsv' \
+              "reports/${name}-all.json" | sort -u > "reports/${name}-all.tsv"
+          done
+          jq -r '.Metadata.ImageConfig.created // empty' reports/upstream-latest-all.json | sed 's/^/upstream latest created: /' >> reports/summary.md || true
+          cat reports/summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-reports
+          path: reports/
+
+      # Gate: same as dashpub, fail on any fixable CRITICAL/HIGH in our images.
+      - name: Trivy gate - patched UBI image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/splunk-operator:ubi
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+          cache-dir: ${{ env.TRIVY_CACHE }}
+          skip-setup-trivy: true
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+
+      - name: Trivy gate - patched distroless image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/splunk-operator:distroless
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+          cache-dir: ${{ env.TRIVY_CACHE }}
+          skip-setup-trivy: true
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/livehybrid/patched-image'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push UBI image
+        id: push_ubi
+        if: github.ref == 'refs/heads/livehybrid/patched-image'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ env.UPSTREAM_VERSION }}-lh.${{ env.LH_REV }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.UPSTREAM_VERSION }}-lh.${{ env.LH_REV }}
+            org.opencontainers.image.description=Splunk Operator ${{ env.UPSTREAM_VERSION }} rebuilt by livehybrid with patched Go toolchain, modules and UBI packages
+          cache-from: type=gha,scope=ubi
+
+      - name: Push distroless image
+        id: push_distroless
+        if: github.ref == 'refs/heads/livehybrid/patched-image'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.distroless
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ env.UPSTREAM_VERSION }}-lh.${{ env.LH_REV }}-distroless
+            ${{ env.IMAGE }}:sha-${{ github.sha }}-distroless
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.UPSTREAM_VERSION }}-lh.${{ env.LH_REV }}-distroless
+          cache-from: type=gha,scope=distroless
+
+      - name: Record digests
+        if: github.ref == 'refs/heads/livehybrid/patched-image'
+        run: |
+          {
+            echo "### Pushed"
+            echo "- \`${IMAGE}:${UPSTREAM_VERSION}-lh.${LH_REV}@${{ steps.push_ubi.outputs.digest }}\`"
+            echo "- \`${IMAGE}:${UPSTREAM_VERSION}-lh.${LH_REV}-distroless@${{ steps.push_distroless.outputs.digest }}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
