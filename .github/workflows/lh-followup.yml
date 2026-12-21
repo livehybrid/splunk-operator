@@ -1,0 +1,235 @@
+# livehybrid fork only: multi-scanner comparison, UBI base experiments, unit
+# tests and a kind smoke test. Pushes nothing to any registry.
+name: LH follow-up scans
+
+on:
+  push:
+    branches: ["livehybrid/ubi-experiments"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GRYPE_VERSION: "0.124.0"
+  SYFT_VERSION: "1.58.0"
+  OSV_VERSION: "2.8.0"
+  LH1_UBI: ghcr.io/livehybrid/splunk-operator:3.2.0-lh.1@sha256:c29645b349d45e3d460fff3241d2afe08f0060aae942ef590933b7c6a6ea04cd
+  LH1_DISTROLESS: ghcr.io/livehybrid/splunk-operator:3.2.0-lh.1-distroless@sha256:30930da80e7a2cdab73163e128e32a809fc30eb4d6425f9e82782d80b0e2d0a2
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: lh1-distroless-amd64, ref: LH1_DISTROLESS, platform: linux/amd64 }
+          - { label: lh1-distroless-arm64, ref: LH1_DISTROLESS, platform: linux/arm64 }
+          - { label: lh1-ubi8-amd64,       ref: LH1_UBI,        platform: linux/amd64 }
+          - { label: lh1-ubi8-arm64,       ref: LH1_UBI,        platform: linux/arm64 }
+          - { label: upstream-3.2.0-amd64, ref: "docker.io/splunk/splunk-operator:3.2.0", platform: linux/amd64 }
+          - { label: cand-ubi9-minimal,  file: lh/Dockerfile.ubi9-minimal, args: "", platform: linux/amd64 }
+          - { label: cand-ubi8-micro,    file: lh/Dockerfile.ubi-micro, args: "UBI=8\nMICRO_TAG=8.10-1797495592\nFULL_TAG=8.10-1797830491", platform: linux/amd64 }
+          - { label: cand-ubi9-micro,    file: lh/Dockerfile.ubi-micro, args: "UBI=9\nMICRO_TAG=9.9-1797409667\nFULL_TAG=9.9-1797496107", platform: linux/amd64 }
+          - { label: cand-ubi10-micro,   file: lh/Dockerfile.ubi-micro, args: "UBI=10\nMICRO_TAG=10.3-1797495513\nFULL_TAG=10.3-1797831394", platform: linux/amd64 }
+    env:
+      TRIVY_CACHE: ${{ github.workspace }}/.cache/trivy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+        if: matrix.file
+      - name: Build candidate
+        if: matrix.file
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          build-args: ${{ matrix.args }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: local/cand:${{ matrix.label }}
+          cache-from: type=gha,scope=${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.label }}
+      - name: Resolve ref
+        id: ref
+        run: |
+          r='${{ matrix.ref }}'
+          if [ -n '${{ matrix.file }}' ]; then r=local/cand:${{ matrix.label }}
+          elif [ -n "${!r:-}" ]; then r="${!r}"; fi
+          echo "ref=$r" >> "$GITHUB_OUTPUT"
+      # Installs Trivy (same pin and settings as livehybrid/dashpub) and prints the dashpub view.
+      - name: Trivy (dashpub settings)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.ref.outputs.ref }}
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+          cache-dir: ${{ env.TRIVY_CACHE }}
+        env:
+          TRIVY_PLATFORM: ${{ matrix.platform }}
+      - name: Install Grype, Syft, OSV-Scanner
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          b=https://github.com/anchore
+          curl -sSfLO "$b/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLO "$b/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_checksums.txt"
+          curl -sSfLO "$b/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLO "$b/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_checksums.txt"
+          curl -sSfLO "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          curl -sSfLO "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_SHA256SUMS"
+          sha256sum --ignore-missing -c grype_${GRYPE_VERSION}_checksums.txt
+          sha256sum --ignore-missing -c syft_${SYFT_VERSION}_checksums.txt
+          sha256sum --ignore-missing -c osv-scanner_SHA256SUMS
+          mkdir -p bin
+          tar -xzf grype_${GRYPE_VERSION}_linux_amd64.tar.gz -C bin grype
+          tar -xzf syft_${SYFT_VERSION}_linux_amd64.tar.gz -C bin syft
+          install -m 0755 osv-scanner_linux_amd64 bin/osv-scanner
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Scan
+        run: |
+          bash lh/scan.sh '${{ steps.ref.outputs.ref }}' '${{ matrix.platform }}' 'out/${{ matrix.label }}'
+          trivy --version | head -1 >> 'out/${{ matrix.label }}/image.txt'
+          grype version | grep -E '^(Version|Vulnerability DB|DB)' >> 'out/${{ matrix.label }}/image.txt' || true
+          python3 lh/summarise.py '${{ matrix.label }}' 'out/${{ matrix.label }}' | tee 'out/${{ matrix.label }}/summary.md' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-${{ matrix.label }}
+          path: out/${{ matrix.label }}/
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: patched, ref: "" }
+          - { label: upstream-3.2.0, ref: "3.2.0" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+      - name: Unit tests (make test, as upstream CI)
+        id: t
+        continue-on-error: true
+        env:
+          TEST_TIMEOUT: 60m
+        run: |
+          make setup/ginkgo
+          go mod tidy
+          make test 2>&1 | tee unit.log | tail -200
+          exit "${PIPESTATUS[0]}"
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo "### unit tests: ${{ matrix.label }} (outcome ${{ steps.t.outcome }})"
+            grep -E '^(Ran [0-9]+ of|FAIL!|SUCCESS!|--- FAIL|ok  |FAIL\s)' unit.log | tail -40 || true
+          } | tee unit-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-${{ matrix.label }}
+          path: |
+            unit-summary.md
+            unit_test*.xml
+
+  kind-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: lh1-distroless, ref: LH1_DISTROLESS }
+          - { label: lh1-ubi8, ref: LH1_UBI }
+          - { label: upstream-3.2.0, ref: "docker.io/splunk/splunk-operator:3.2.0" }
+          - { label: cand-ubi9-micro, file: lh/Dockerfile.ubi-micro, args: "UBI=9\nMICRO_TAG=9.9-1797409667\nFULL_TAG=9.9-1797496107" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+        with:
+          version: v0.33.0
+          cluster_name: smoke
+      - uses: docker/setup-buildx-action@v3
+        if: matrix.file
+      - name: Build candidate
+        if: matrix.file
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          build-args: ${{ matrix.args }}
+          platforms: linux/amd64
+          load: true
+          tags: local/cand:${{ matrix.label }}
+          cache-from: type=gha,scope=${{ matrix.label }}
+      - name: Resolve and load image
+        id: ref
+        run: |
+          r='${{ matrix.ref }}'
+          if [ -n '${{ matrix.file }}' ]; then r=local/cand:${{ matrix.label }}
+          elif [ -n "${!r:-}" ]; then r="${!r}"; fi
+          [ -n '${{ matrix.file }}' ] || docker pull --platform linux/amd64 "$r"
+          kind load docker-image "$r" --name smoke
+          echo "ref=$r" >> "$GITHUB_OUTPUT"
+      - name: Install CRDs and operator (chart from this checkout)
+        run: |
+          set -euxo pipefail
+          kubectl apply --server-side -k config/crd
+          helm dependency build helm-chart/splunk-operator
+          helm install splunk-operator helm-chart/splunk-operator -n splunk-operator --create-namespace \
+            --set splunkOperator.image.repository='${{ steps.ref.outputs.ref }}' \
+            --set splunkOperator.image.pullPolicy=IfNotPresent \
+            --set splunkOperator.clusterWideAccess=false \
+            --set splunkOperator.splunkGeneralTerms=--accept-sgt-current-at-splunk-com \
+            --wait --timeout 5m
+          kubectl -n splunk-operator rollout status deploy/splunk-operator-controller-manager --timeout 180s
+      - name: Reconcile a Standalone CR (no Splunk pod needs to start)
+        run: |
+          set -euxo pipefail
+          cat <<'EOF' | kubectl apply -f -
+          apiVersion: enterprise.splunk.com/v4
+          kind: Standalone
+          metadata:
+            name: smoke
+            namespace: splunk-operator
+          spec:
+            image: docker.io/splunk/splunk:10.4.0
+            imagePullPolicy: Never
+          EOF
+          for i in $(seq 1 60); do
+            kubectl -n splunk-operator get sts splunk-smoke-standalone >/dev/null 2>&1 && break
+            sleep 5
+          done
+          kubectl -n splunk-operator get sts,cm,secret,svc
+          # The probe ConfigMap is built from /tools/k8_probes/*.sh read inside the operator image.
+          kubectl -n splunk-operator get cm -o json | jq -e '[.items[] | select(.data["readinessProbe.sh"] != null and (.data["readinessProbe.sh"] | length) > 0)] | length > 0'
+          kubectl -n splunk-operator get sts splunk-smoke-standalone
+      - name: Operator health after reconcile
+        if: always()
+        run: |
+          mkdir -p smoke
+          kubectl -n splunk-operator get pods -o wide | tee smoke/pods.txt
+          kubectl -n splunk-operator get pods -o jsonpath='{range .items[*]}{.metadata.name} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount} image={.status.containerStatuses[0].image}{"\n"}{end}' | grep '^splunk-operator-controller-manager' | tee smoke/operator.txt
+          kubectl -n splunk-operator logs deploy/splunk-operator-controller-manager --all-containers > smoke/operator.log 2>&1 || true
+          grep -i -E 'failed to read file|permission denied|read-only file system|x509|no such file' smoke/operator.log | head -20 | tee smoke/log-flags.txt || true
+          {
+            echo "### kind smoke: ${{ matrix.label }}"
+            cat smoke/operator.txt
+            echo "log flags: $(wc -l < smoke/log-flags.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -q 'ready=true restarts=0' smoke/operator.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.label }}
+          path: smoke/
