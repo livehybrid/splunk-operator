@@ -32,3 +32,15 @@ rc=0; osv-scanner scan image --archive --format json --output "$out/osv.json" "$
 echo "osv-scanner exit $rc" >> "$out/image.txt"
 [ -s "$out/osv.json" ] || { echo "osv-scanner produced no output (exit $rc)"; exit 1; }
 rm -f "$tar"
+
+# NeuVector standalone scanner (SUSE, own vulnerability DB baked into the image):
+# the independent third scanner for RHEL content, where OSV-Scanner mis-matches
+# streams. Scans the local image through the docker socket. Non-fatal.
+mkdir -p "$out/nv"
+docker pull -q neuvector/scanner:6 >/dev/null
+docker image inspect neuvector/scanner:6 --format 'neuvector/scanner:6 {{.Id}}' >> "$out/image.txt"
+repo="${local%:*}"; tag="${local##*:}"
+docker run --rm -e SCANNER_REPOSITORY="$repo" -e SCANNER_TAG="$tag" -e SCANNER_ON_DEMAND=true \
+  -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/$out/nv:/var/neuvector" neuvector/scanner:6 \
+  > "$out/nv/stdout.txt" 2>&1 || echo "neuvector exit $?" >> "$out/image.txt"
+if [ -s "$out/nv/scan_result.json" ]; then cp "$out/nv/scan_result.json" "$out/neuvector.json"; else tail -20 "$out/nv/stdout.txt"; fi
