@@ -14,7 +14,14 @@ permissions:
 
 env:
   UPSTREAM_VERSION: "3.2.0"
-  LH_REV: "1"
+  LH_REV: "2"
+  # UBI variant: ubi9-micro with packages upgraded via dnf --installroot (no rpm/microdnf,
+  # so no sqlite-libs, krb5-libs, libzstd or shadow-utils in the final image).
+  UBI_DOCKERFILE: lh/Dockerfile.ubi-micro
+  UBI_BUILD_ARGS: |
+    UBI=9
+    MICRO_TAG=9.9-1797409667
+    FULL_TAG=9.9-1797496107
   IMAGE: ghcr.io/livehybrid/splunk-operator
   TRIVY_CACHE: ${{ github.workspace }}/.cache/trivy
 
@@ -34,7 +41,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
+          file: ${{ env.UBI_DOCKERFILE }}
+          build-args: ${{ env.UBI_BUILD_ARGS }}
           platforms: linux/amd64
           load: true
           tags: local/splunk-operator:ubi
@@ -142,13 +150,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Never overwrite a published tag: bump LH_REV for a new build.
+      - name: Refuse to overwrite existing tags
+        if: github.ref == 'refs/heads/livehybrid/patched-image'
+        run: |
+          for t in "${UPSTREAM_VERSION}-lh.${LH_REV}" "${UPSTREAM_VERSION}-lh.${LH_REV}-distroless"; do
+            if docker buildx imagetools inspect "${IMAGE}:${t}" >/dev/null 2>&1; then
+              echo "::error::${IMAGE}:${t} already exists; bump LH_REV"; exit 1
+            fi
+          done
+
       - name: Push UBI image
         id: push_ubi
         if: github.ref == 'refs/heads/livehybrid/patched-image'
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
+          file: ${{ env.UBI_DOCKERFILE }}
+          build-args: ${{ env.UBI_BUILD_ARGS }}
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
@@ -159,7 +178,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ env.UPSTREAM_VERSION }}-lh.${{ env.LH_REV }}
-            org.opencontainers.image.description=Splunk Operator ${{ env.UPSTREAM_VERSION }} rebuilt by livehybrid with patched Go toolchain, modules and UBI packages
+            org.opencontainers.image.description=Splunk Operator ${{ env.UPSTREAM_VERSION }} rebuilt by livehybrid on ubi9-micro with patched Go toolchain and modules
           cache-from: type=gha,scope=ubi
 
       - name: Push distroless image

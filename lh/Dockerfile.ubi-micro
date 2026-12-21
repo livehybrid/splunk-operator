@@ -1,0 +1,69 @@
+# livehybrid: operator on UBI micro. The final image has no package manager
+# (no rpm, microdnf or dnf), so none of sqlite-libs, krb5-libs, libzstd or
+# shadow-utils. Packages are upgraded into the micro root from a full UBI stage
+# (Red Hat's documented "dnf --installroot" pattern for ubi-micro).
+ARG UBI=9
+ARG MICRO_TAG=9.9-1797409667
+ARG FULL_TAG=9.9-1797496107
+ARG BUILDER_IMAGE=golang:1.26.12
+ARG GOTOOLCHAIN=auto
+ARG BUILDPLATFORM
+
+# Build the manager binary (identical to the upstream Dockerfile)
+FROM --platform=${BUILDPLATFORM} ${BUILDER_IMAGE} AS builder
+WORKDIR /workspace
+ENV GOTOOLCHAIN=${GOTOOLCHAIN}
+COPY go.mod go.mod
+COPY go.sum go.sum
+RUN go mod download
+COPY cmd/main.go cmd/main.go
+COPY api/ api/
+COPY internal/controller/ internal/controller/
+COPY pkg/ pkg/
+COPY tools/ tools/
+COPY hack hack/
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} GOFIPS140=v1.0.0 go build -a -o manager cmd/main.go
+
+FROM registry.access.redhat.com/ubi${UBI}/ubi-micro:${MICRO_TAG} AS micro
+
+FROM registry.access.redhat.com/ubi${UBI}/ubi:${FULL_TAG} AS rootfs
+ARG UBI
+COPY --from=micro / /mnt/rootfs/
+RUN set -eux; \
+    dnf -y --installroot=/mnt/rootfs --releasever=${UBI} --nodocs --setopt=install_weak_deps=0 upgrade; \
+    rpm --root /mnt/rootfs -q ca-certificates || dnf -y --installroot=/mnt/rootfs --releasever=${UBI} --nodocs --setopt=install_weak_deps=0 install ca-certificates; \
+    dnf -y --installroot=/mnt/rootfs --releasever=${UBI} clean all; \
+    rm -rf /mnt/rootfs/var/cache/dnf /mnt/rootfs/var/log/dnf* /mnt/rootfs/var/log/hawkey.log; \
+    echo 'nonroot:x:1001:1001::/home/nonroot:/sbin/nologin' >> /mnt/rootfs/etc/passwd; \
+    echo 'nonroot:x:1001:' >> /mnt/rootfs/etc/group; \
+    mkdir -p /mnt/rootfs/home/nonroot /mnt/rootfs/licenses /mnt/rootfs/tools/k8_probes; \
+    chown 1001:1001 /mnt/rootfs/home/nonroot; \
+    rpm --root /mnt/rootfs -qa | sort
+
+FROM scratch
+COPY --from=rootfs /mnt/rootfs/ /
+
+LABEL name="splunk" \
+      maintainer="support@splunk.com" \
+      vendor="splunk" \
+      version="3.2.0" \
+      release="1" \
+      summary="Simplify the Deployment & Management of Splunk Products on Kubernetes" \
+      description="The Splunk Operator for Kubernetes (SOK) makes it easy for Splunk Administrators to deploy and operate Enterprise deployments in a Kubernetes infrastructure. Packaged as a container, it uses the operator pattern to manage Splunk-specific custom resources, following best practices to manage all the underlying Kubernetes objects for you."
+
+ENV OPERATOR=/manager \
+    USER_UID=1001 \
+    USER_NAME=nonroot
+
+WORKDIR /
+COPY --from=builder /workspace/manager .
+COPY tools/EULA_Red_Hat_Universal_Base_Image_English_20190422.pdf /licenses/
+COPY LICENSE /licenses/LICENSE-2.0.txt
+COPY tools/k8_probes/livenessProbe.sh /tools/k8_probes/
+COPY tools/k8_probes/readinessProbe.sh /tools/k8_probes/
+COPY tools/k8_probes/startupProbe.sh /tools/k8_probes/
+
+USER 1001
+ENTRYPOINT ["/manager"]
