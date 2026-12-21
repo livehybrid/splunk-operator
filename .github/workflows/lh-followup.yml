@@ -56,7 +56,7 @@ jobs:
         run: |
           r='${{ matrix.ref }}'
           if [ -n '${{ matrix.file }}' ]; then r=local/cand:${{ matrix.label }}
-          elif [ -n "${!r:-}" ]; then r="${!r}"; fi
+          elif [[ $r =~ ^[A-Z0-9_]+$ ]]; then r="${!r}"; fi
           echo "ref=$r" >> "$GITHUB_OUTPUT"
       # Installs Trivy (same pin and settings as livehybrid/dashpub) and prints the dashpub view.
       - name: Trivy (dashpub settings)
@@ -177,9 +177,9 @@ jobs:
         run: |
           r='${{ matrix.ref }}'
           if [ -n '${{ matrix.file }}' ]; then r=local/cand:${{ matrix.label }}
-          elif [ -n "${!r:-}" ]; then r="${!r}"; fi
-          [ -n '${{ matrix.file }}' ] || docker pull --platform linux/amd64 "$r"
-          kind load docker-image "$r" --name smoke
+          elif [[ $r =~ ^[A-Z0-9_]+$ ]]; then r="${!r}"; fi
+          # Pushed images are pulled by the kind node straight from the registry (public, by digest).
+          if [ -n '${{ matrix.file }}' ]; then kind load docker-image "$r" --name smoke; fi
           echo "ref=$r" >> "$GITHUB_OUTPUT"
       - name: Install CRDs and operator (chart from this checkout)
         run: |

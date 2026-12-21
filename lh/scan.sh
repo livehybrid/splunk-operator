@@ -5,12 +5,24 @@
 set -euo pipefail
 ref="$1"; platform="$2"; out="$3"
 mkdir -p "$out"
-if ! docker image inspect "$ref" >/dev/null 2>&1; then
-  docker pull --platform "$platform" "$ref"
+local=local/scan:target
+if docker image inspect "$ref" >/dev/null 2>&1; then
+  docker tag "$ref" "$local"
+  echo "local build $ref" > "$out/image.txt"
+else
+  # Resolve the per-platform manifest from the index, so we scan exactly the
+  # bytes a node of that architecture pulls (and docker save works).
+  repo="${ref%@*}"; last="${repo##*/}"; [[ $last == *:* ]] && repo="${repo%:*}"
+  pd=$(docker buildx imagetools inspect --raw "$ref" | jq -r --arg a "${platform#linux/}" \
+       '.manifests[]? | select(.platform.os=="linux" and .platform.architecture==$a) | .digest' | head -1)
+  src="$ref"; [ -n "$pd" ] && src="$repo@$pd"
+  docker pull --platform "$platform" "$src"
+  docker tag "$src" "$local"
+  echo "ref $ref platform $platform manifest ${pd:-single-manifest}" > "$out/image.txt"
 fi
-docker image inspect "$ref" --format '{{.Os}}/{{.Architecture}} {{.Id}} {{json .RepoDigests}}' | tee "$out/image.txt"
+docker image inspect "$local" --format '{{.Os}}/{{.Architecture}} id={{.Id}}' | tee -a "$out/image.txt"
 tar="$RUNNER_TEMP/img.tar"
-docker save -o "$tar" "$ref"
+docker save -o "$tar" "$local"
 
 trivy image --quiet --cache-dir "${TRIVY_CACHE:-$HOME/.cache/trivy}" --skip-db-update \
   --scanners vuln --pkg-types os,library --format json -o "$out/trivy.json" --input "$tar"
