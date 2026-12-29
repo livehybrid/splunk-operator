@@ -150,12 +150,13 @@ jobs:
               log = open("unit_test.log", errors="replace").read()
               passed = len(re.findall(r"^\s*--- PASS: ", log, re.M))
               failed = sorted(set(re.findall(r"^\s*--- FAIL: (\S+)", log, re.M)))
-              pkg_ok = len(re.findall(r"^ok\s+\S+", log, re.M))
-              pkg_fail = sorted(set(re.findall(r"^FAIL\s+(\S+)", log, re.M)))
+              ran = re.search(r"Ginkgo ran (\d+) suites?", log)
+              bad = re.search(r"There were failures detected in the following suites:\n((?:[ \t]+\S.*\n)+)", log)
+              bad_suites = [l.split()[0] for l in bad.group(1).splitlines()] if bad else []
               print(f"- go test functions: {passed} passed, {len(failed)} failed")
               for name in failed:
                   print(f"  - FAILED test: {name}")
-              print(f"- packages: {pkg_ok} ok, {len(pkg_fail)} failed {' '.join(pkg_fail)}")
+              print(f"- Ginkgo suites: {ran.group(1) if ran else '?'} ran, {len(bad_suites)} failed {' '.join(bad_suites)}")
           EOF
 
       - name: Upload test report
@@ -193,6 +194,9 @@ jobs:
           persist-credentials: false
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # Pinned by digest (what :latest resolved to on 29 Dec 2026) instead of the default tonistiigi/binfmt:latest.
+          image: docker.io/tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
