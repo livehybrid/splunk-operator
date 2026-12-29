@@ -1,0 +1,496 @@
+# Unofficial 3.3.0 build of the Splunk Operator from this fork.
+#
+# Run it from the Actions tab (dry_run on by default), or push a tag
+# v3.3.0-lh.N to build and publish. A dry run tests, builds, scans and
+# generates the release YAML, but pushes no image and creates no release.
+#
+# Publishing pushes docker.io/livehybrid/splunk-operator:3.3.0-lh.N (and the
+# same tag on ghcr.io), plus a -distroless variant of each, then creates a
+# GitHub release. It never writes :latest or a plain 3.3.0 tag.
+name: lh-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: build, test and scan, but publish nothing"
+        type: boolean
+        default: true
+      version_suffix:
+        description: "Release suffix, gives image tag 3.3.0-<suffix> (lh.N)"
+        type: string
+        default: lh.1
+  push:
+    tags:
+      - "v3.3.0-lh.*"
+
+permissions: {}
+
+concurrency:
+  group: lh-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_VERSION: "3.3.0"
+  DOCKERHUB_REPO: docker.io/livehybrid/splunk-operator
+  GHCR_REPO: ghcr.io/livehybrid/splunk-operator
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      suffix: ${{ steps.meta.outputs.suffix }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      git_tag: ${{ steps.meta.outputs.git_tag }}
+    steps:
+      - name: Work out version and mode
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_SUFFIX: ${{ inputs.version_suffix }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            dry_run="$INPUT_DRY_RUN"
+            suffix="$INPUT_SUFFIX"
+          else
+            dry_run=false
+            suffix="${REF_NAME#v${UPSTREAM_VERSION}-}"
+          fi
+          # Only lh.<number> is accepted, so the tag can never be latest,
+          # a plain version or a commit-style suffix.
+          if ! printf '%s' "$suffix" | grep -Eq '^lh\.[1-9][0-9]{0,3}$'; then
+            echo "::error::version_suffix must look like lh.1, lh.2, ... (got '$suffix')"
+            exit 1
+          fi
+          image_tag="${UPSTREAM_VERSION}-${suffix}"
+          git_tag="v${image_tag}"
+          if [ "$dry_run" != "true" ]; then
+            case "$REF" in
+              refs/heads/release/3.3.0-lh) ;;
+              "refs/tags/${git_tag}") ;;
+              *) echo "::error::Publishing is only allowed from release/3.3.0-lh or tag ${git_tag} (ref is $REF)"; exit 1 ;;
+            esac
+          fi
+          {
+            echo "dry_run=$dry_run"
+            echo "suffix=$suffix"
+            echo "image_tag=$image_tag"
+            echo "git_tag=$git_tag"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### lh-release"
+            echo "- dry run: \`$dry_run\`"
+            echo "- image tag: \`$image_tag\` (and \`$image_tag-distroless\`)"
+            echo "- release tag: \`$git_tag\`"
+            echo "- commit: \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: test
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read Go version from .env
+        id: go
+        run: echo "version=$(awk -F= '$1 == "GO_VERSION" { print $2; exit }' .env)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+
+      - name: Check Go toolchain matches .env
+        run: make verify-go-version
+
+      - name: Install ginkgo
+        run: make setup/ginkgo
+
+      - name: Unit tests (make test)
+        env:
+          UNIT_TEST_REPORT_FILE: unit_test.xml
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee unit_test.log
+
+      - name: Summarise test results
+        if: always()
+        run: |
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, re, xml.etree.ElementTree as ET
+          print("### Unit tests")
+          if os.path.exists("unit_test.xml"):
+              root = ET.parse("unit_test.xml").getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              t = sum(int(s.get("tests", 0)) for s in suites)
+              f = sum(int(s.get("failures", 0)) for s in suites)
+              e = sum(int(s.get("errors", 0)) for s in suites)
+              sk = sum(int(s.get("skipped", 0)) for s in suites)
+              print(f"- Ginkgo specs (junit): {t} total, {f} failed, {e} errors, {sk} skipped")
+              for s in suites:
+                  for c in s.findall("testcase"):
+                      if c.find("failure") is not None or c.find("error") is not None:
+                          print(f"  - FAILED spec: {c.get('name')}")
+          else:
+              print("- no junit report was written")
+          if os.path.exists("unit_test.log"):
+              log = open("unit_test.log", errors="replace").read()
+              passed = len(re.findall(r"^\s*--- PASS: ", log, re.M))
+              failed = sorted(set(re.findall(r"^\s*--- FAIL: (\S+)", log, re.M)))
+              pkg_ok = len(re.findall(r"^ok\s+\S+", log, re.M))
+              pkg_fail = sorted(set(re.findall(r"^FAIL\s+(\S+)", log, re.M)))
+              print(f"- go test functions: {passed} passed, {len(failed)} failed")
+              for name in failed:
+                  print(f"  - FAILED test: {name}")
+              print(f"- packages: {pkg_ok} ok, {len(pkg_fail)} failed {' '.join(pkg_fail)}")
+          EOF
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-report
+          path: |
+            unit_test.xml
+            unit_test.log
+            coverage.out
+          retention-days: 14
+          if-no-files-found: ignore
+
+  build:
+    name: build (${{ matrix.variant }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            dockerfile: Dockerfile
+            tag_suffix: ""
+          - variant: distroless
+            dockerfile: Dockerfile.distroless
+            tag_suffix: "-distroless"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Same arguments as the Makefile's docker-buildx target, except that the
+      # result goes to an OCI archive instead of being pushed. The publish job
+      # pushes this exact archive, so the published digest is the one built,
+      # tested and scanned here.
+      - name: Build linux/amd64 + linux/arm64 (no push)
+        env:
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}${{ matrix.tag_suffix }}
+        run: |
+          set -euo pipefail
+          go_version="$(awk -F= '$1 == "GO_VERSION" { print $2; exit }' .env)"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg GO_VERSION="$go_version" \
+            --build-arg GOFIPS140=v1.0.0 \
+            --provenance=false --sbom=false \
+            --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.revision="${GITHUB_SHA}" \
+            --label org.opencontainers.image.version="${IMAGE_TAG}" \
+            --label org.opencontainers.image.description="Unofficial build of Splunk's open-source Splunk Operator. Not made, supported or endorsed by Splunk." \
+            --tag "${DOCKERHUB_REPO}:${IMAGE_TAG}" \
+            --file "$DOCKERFILE" \
+            --metadata-file metadata.json \
+            --output type=oci,dest=image.tar \
+            .
+
+      - name: Record digests
+        env:
+          VARIANT: ${{ matrix.variant }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}${{ matrix.tag_suffix }}
+        run: |
+          set -euo pipefail
+          mkdir -p oci && tar -xf image.tar -C oci
+          index_digest="$(jq -r '.manifests[0].digest' oci/index.json)"
+          meta_digest="$(jq -r '."containerimage.digest" // empty' metadata.json)"
+          if [ -n "$meta_digest" ] && [ "$index_digest" != "$meta_digest" ]; then
+            echo "::error::digest mismatch: archive $index_digest, buildx $meta_digest"; exit 1
+          fi
+          {
+            echo "${IMAGE_TAG} index ${index_digest}"
+            jq -r --arg t "$IMAGE_TAG" '.manifests[] | "\($t) \(.platform.os)/\(.platform.architecture) \(.digest)"' \
+              "oci/blobs/sha256/${index_digest#sha256:}"
+          } > "digests-${VARIANT}.txt"
+          cat "digests-${VARIANT}.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf oci
+          ls -l image.tar
+
+      - name: Upload image archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.variant }}
+          path: |
+            image.tar
+            digests-${{ matrix.variant }}.txt
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  artifacts:
+    name: artifacts
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read Go version from .env
+        id: go
+        run: echo "version=$(awk -F= '$1 == "GO_VERSION" { print $2; exit }' .env)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+
+      - name: make generate-artifacts
+        env:
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          enterprise_image="$(awk -F= '$1 == "SPLUNK_ENTERPRISE_RELEASE_IMAGE" { print $2; exit }' .env)"
+          make generate-artifacts \
+            IMG="${DOCKERHUB_REPO}:${IMAGE_TAG}" \
+            VERSION="${UPSTREAM_VERSION}" \
+            SPLUNK_ENTERPRISE_IMAGE="${enterprise_image}"
+          ls -l "release-${UPSTREAM_VERSION}"
+          grep -n "image: ${DOCKERHUB_REPO}:${IMAGE_TAG}" "release-${UPSTREAM_VERSION}/splunk-operator-cluster.yaml"
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd "release-${UPSTREAM_VERSION}"
+          sha256sum splunk-operator-*.yaml > SHA256SUMS.yaml.txt
+          cat SHA256SUMS.yaml.txt | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release YAML
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-yaml
+          path: release-${{ env.UPSTREAM_VERSION }}/
+          retention-days: 14
+          if-no-files-found: error
+
+  scan:
+    name: scan (${{ matrix.variant }}, amd64)
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [standard, distroless]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.variant }}
+
+      - name: Extract linux/amd64 image
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          skopeo --override-os linux --override-arch amd64 copy \
+            oci-archive:image.tar docker-archive:amd64.tar
+          ls -l amd64.tar
+
+      - name: Trivy vulnerability report (all severities)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: amd64.tar
+          format: table
+          output: trivy-${{ matrix.variant }}-amd64.txt
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: "0"
+
+      - name: Trivy JSON report
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: amd64.tar
+          format: json
+          output: trivy-${{ matrix.variant }}-amd64.json
+          exit-code: "0"
+          skip-setup-trivy: true
+
+      - name: SPDX SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: amd64.tar
+          format: spdx-json
+          output: sbom-${{ matrix.variant }}-amd64.spdx.json
+          skip-setup-trivy: true
+
+      - name: Summarise findings
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Trivy, ${VARIANT}, linux/amd64"
+            jq -r '[.Results[]?.Vulnerabilities[]?] as $v
+                   | "- vulnerabilities: \($v | length) total; "
+                     + ([ "CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN" ]
+                        | map(. as $s | "\($s) \([$v[] | select(.Severity == $s)] | length)") | join(", "))
+                     + "; with a fix available: \([$v[] | select(.FixedVersion != null and .FixedVersion != "")] | length)"' \
+              "trivy-${VARIANT}-amd64.json"
+            echo "- SBOM packages: $(jq '.packages | length' "sbom-${VARIANT}-amd64.spdx.json")"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Release gate: no CRITICAL vulnerability that already has a fix.
+      - name: Gate on fixable CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: amd64.tar
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+
+      - name: Upload scan results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-${{ matrix.variant }}
+          path: |
+            trivy-${{ matrix.variant }}-amd64.txt
+            trivy-${{ matrix.variant }}-amd64.json
+            sbom-${{ matrix.variant }}-amd64.spdx.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  publish:
+    name: publish
+    needs: [prepare, test, build, artifacts, scan]
+    if: needs.prepare.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+      GIT_TAG: ${{ needs.prepare.outputs.git_tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dl
+
+      - name: Check tags
+        run: |
+          set -euo pipefail
+          for t in "$IMAGE_TAG" "$IMAGE_TAG-distroless"; do
+            case "$t" in
+              latest|"$UPSTREAM_VERSION"|"$UPSTREAM_VERSION"-distroless|*306401b*)
+                echo "::error::refusing to publish tag $t"; exit 1 ;;
+            esac
+          done
+
+      - name: Log in to registries
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must be set on the 'release' environment"; exit 1
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | skopeo login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push images (exact digests from the build job)
+        run: |
+          set -euo pipefail
+          : > digests.txt
+          for variant in standard distroless; do
+            suffix=""; [ "$variant" = distroless ] && suffix="-distroless"
+            tag="${IMAGE_TAG}${suffix}"
+            archive="dl/image-${variant}/image.tar"
+            want="$(awk '$2 == "index" { print $3 }' "dl/image-${variant}/digests-${variant}.txt")"
+            for repo in "$DOCKERHUB_REPO" "$GHCR_REPO"; do
+              if skopeo inspect --raw "docker://${repo}:${tag}" >/dev/null 2>&1; then
+                echo "::error::${repo}:${tag} already exists; use a new version_suffix"; exit 1
+              fi
+              skopeo copy --all --preserve-digests "oci-archive:${archive}" "docker://${repo}:${tag}"
+              got="sha256:$(skopeo inspect --raw "docker://${repo}:${tag}" | sha256sum | cut -d' ' -f1)"
+              if [ "$got" != "$want" ]; then
+                echo "::error::${repo}:${tag} has digest $got, expected $want"; exit 1
+              fi
+              echo "${repo}:${tag}@${want}" >> digests.txt
+            done
+            cat "dl/image-${variant}/digests-${variant}.txt" >> digests.txt
+          done
+          cat digests.txt | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          cp dl/release-yaml/* assets/
+          cp digests.txt assets/digests.txt
+          cp dl/scan-standard/sbom-standard-amd64.spdx.json dl/scan-distroless/sbom-distroless-amd64.spdx.json assets/
+          (cd assets && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS)
+          {
+            echo "Unofficial build of Splunk's open-source Splunk Operator. Not made, supported or endorsed by Splunk."
+            echo
+            echo "Built from upstream ${UPSTREAM_VERSION} (commit \`${GITHUB_SHA}\`) with one change: the Makefile's last line uses \`-include\` so the build works without an internal file that is not in the public repository."
+            echo
+            echo "Images:"
+            echo
+            echo '```'
+            grep '@sha256' digests.txt
+            echo '```'
+            echo
+            echo "Install (cluster-wide): \`kubectl apply -f splunk-operator-crds.yaml --server-side\` then \`kubectl apply -f splunk-operator-cluster.yaml\`. The YAML references \`${DOCKERHUB_REPO}:${IMAGE_TAG}\`."
+            echo
+            echo "Assets: CRD and install YAML, image digests, SPDX SBOMs (linux/amd64) and SHA256SUMS."
+          } > notes.md
+          if [ "$EVENT" = "push" ]; then
+            gh release create "$GIT_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Splunk Operator ${IMAGE_TAG} (unofficial)" --notes-file notes.md assets/*
+          else
+            gh release create "$GIT_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Splunk Operator ${IMAGE_TAG} (unofficial)" --notes-file notes.md assets/*
+          fi
