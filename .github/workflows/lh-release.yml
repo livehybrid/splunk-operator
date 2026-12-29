@@ -479,7 +479,7 @@ jobs:
           {
             echo "Unofficial build of Splunk's open-source Splunk Operator. Not made, supported or endorsed by Splunk."
             echo
-            echo "Built from upstream ${UPSTREAM_VERSION} (commit \`${GITHUB_SHA}\`) with one change: the Makefile's last line uses \`-include\` so the build works without an internal file that is not in the public repository."
+            echo "Built from Splunk's upstream ${UPSTREAM_VERSION} (commit \`306401bc5658a6253394d45c1a0d6c62882ecacb\`), at this fork's commit \`${GITHUB_SHA}\`, with one change to the source: the Makefile's last line uses \`-include\` so the build works without an internal file that is not in the public repository."
             echo
             echo "Images:"
             echo
